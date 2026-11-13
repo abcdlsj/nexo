@@ -382,6 +382,11 @@ proxies:
   methods and never re-sends POST/PUT/PATCH bodies.
 - Avoid `write_timeout` on WebSocket routes; a total write cap is incompatible
   with hijacked long-lived connections.
+- A request whose `Accept` asks for `text/event-stream` is treated as a
+  stream: it is not cut for being slow to answer (no response header timeout)
+  and its response carries no write deadline, because an agent's first token
+  arrives only after the model has thought. Ordinary requests keep the route's
+  timeouts.
 
 ### Request limits
 

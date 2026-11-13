@@ -3,8 +3,11 @@ package proxy
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -144,12 +147,21 @@ func TestResponseHeaderTimeout(t *testing.T) {
 			if h == nil {
 				t.Fatal("New returned nil handler")
 			}
-			tr, ok := h.proxy.Transport.(*http.Transport)
+			st, ok := h.proxy.Transport.(streamTransport)
 			if !ok {
 				t.Fatalf("unexpected transport type %T", h.proxy.Transport)
 			}
+			tr, ok := st.plain.(*http.Transport)
+			if !ok {
+				t.Fatalf("unexpected plain transport %T", st.plain)
+			}
 			if tr.ResponseHeaderTimeout != tc.want {
 				t.Fatalf("ResponseHeaderTimeout = %v, want %v", tr.ResponseHeaderTimeout, tc.want)
+			}
+			// A stream is never cut for being slow to answer.
+			sr, _ := st.stream.(*http.Transport)
+			if sr == nil || sr.ResponseHeaderTimeout != 0 {
+				t.Fatalf("stream transport = %+v, want no header timeout", sr)
 			}
 		})
 	}
@@ -296,5 +308,37 @@ func TestIsAuthExcluded(t *testing.T) {
 				t.Fatalf("IsAuthExcluded(%q) = %v, want %v", tc.path, got, tc.expected)
 			}
 		})
+	}
+}
+
+// A stream waits for its headers as long as the model thinks: the route's
+// response header timeout only bounds an ordinary request.
+func TestStreamIgnoresTheHeaderTimeout(t *testing.T) {
+	t.Parallel()
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: hi\n\n")
+	}))
+	t.Cleanup(up.Close)
+
+	h := New(&Config{Upstream: up.URL, ResponseHeaderTimeout: "100ms"}, "example.test", "100ms")
+	if h == nil {
+		t.Fatal("no handler")
+	}
+
+	plain := httptest.NewRequest(http.MethodPost, "http://example.test/v1/messages", strings.NewReader("{}"))
+	plainRec := httptest.NewRecorder()
+	h.ServeHTTP(plainRec, plain)
+	if plainRec.Code != http.StatusBadGateway {
+		t.Errorf("a slow plain request: %d, want 502", plainRec.Code)
+	}
+
+	stream := httptest.NewRequest(http.MethodPost, "http://example.test/v1/messages", strings.NewReader("{}"))
+	stream.Header.Set("Accept", "text/event-stream")
+	streamRec := httptest.NewRecorder()
+	h.ServeHTTP(streamRec, stream)
+	if streamRec.Code != http.StatusOK || !strings.Contains(streamRec.Body.String(), "data: hi") {
+		t.Errorf("a slow stream: %d %q", streamRec.Code, streamRec.Body)
 	}
 }

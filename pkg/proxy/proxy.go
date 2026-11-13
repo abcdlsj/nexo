@@ -19,6 +19,10 @@ import (
 
 const (
 	defaultResponseHeaderTimeout = 30 * time.Second
+	// streamResponseHeaderTimeout is the wait for a stream's headers. An
+	// agent's first token arrives after the model has thought, which is
+	// minutes on a hard prompt, so a stream is not timed out on the way in.
+	streamResponseHeaderTimeout = 0
 
 	// Cache durations
 	longTermCache  = "public, max-age=86400, stale-while-revalidate=3600" // 1 day, stale 1 hour
@@ -143,6 +147,31 @@ type PortalConfig struct {
 	Group       string `mapstructure:"group" yaml:"group,omitempty"`
 	Order       int    `mapstructure:"order" yaml:"order,omitempty"`
 	Hidden      bool   `mapstructure:"hidden" yaml:"hidden,omitempty"`
+}
+
+// isStreamRequest reports whether a request asks for an event stream. An
+// agent's stream carries its first token only after the model has thought,
+// which can be minutes; such a request must not be cut for being slow to
+// answer, and its response must not be cut for being long.
+func isStreamRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(r.Header.Get("Accept")), "text/event-stream")
+}
+
+// streamTransport picks the transport per request: a stream waits for its
+// headers as long as it takes, everything else keeps the route's timeout.
+type streamTransport struct {
+	plain  http.RoundTripper
+	stream http.RoundTripper
+}
+
+func (t streamTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if isStreamRequest(r) {
+		return t.stream.RoundTrip(r)
+	}
+	return t.plain.RoundTrip(r)
 }
 
 // Handler represents a proxy handler
@@ -281,7 +310,10 @@ func New(cfg *Config, host string, responseHeaderTimeoutDefault string) *Handler
 
 	p := httputil.NewSingleHostReverseProxy(target)
 	responseHeaderTimeout := resolveResponseHeaderTimeout(cfg, responseHeaderTimeoutDefault)
-	p.Transport = newProxyTransport(responseHeaderTimeout)
+	p.Transport = streamTransport{
+		plain:  newProxyTransport(responseHeaderTimeout),
+		stream: newProxyTransport(streamResponseHeaderTimeout),
+	}
 	p.FlushInterval = -1 // flush immediately for streaming responses
 	p.Director = createDirector(p.Director)
 	p.ModifyResponse = createResponseModifier(target, host, cfg.CacheEnabled())
@@ -311,6 +343,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.redirect != "" {
 		http.Redirect(w, r, EnsureSchema(h.redirect), http.StatusTemporaryRedirect)
 		return
+	}
+	// A write timeout bounds one response as a whole, and a stream is one
+	// long response: it is lifted here and left to the stream itself.
+	if isStreamRequest(r) {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 	}
 	h.proxy.ServeHTTP(w, r)
 }
