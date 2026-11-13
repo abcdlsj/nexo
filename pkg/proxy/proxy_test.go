@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -340,5 +341,69 @@ func TestStreamIgnoresTheHeaderTimeout(t *testing.T) {
 	h.ServeHTTP(streamRec, stream)
 	if streamRec.Code != http.StatusOK || !strings.Contains(streamRec.Body.String(), "data: hi") {
 		t.Errorf("a slow stream: %d %q", streamRec.Code, streamRec.Body)
+	}
+}
+
+// A stream reaches the client as the upstream produces it: the first event is
+// readable while the upstream is still thinking about the second.
+func TestStreamIsDeliveredAsItArrives(t *testing.T) {
+	t.Parallel()
+	const think = 400 * time.Millisecond
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		f := w.(http.Flusher)
+		io.WriteString(w, "data: early\n\n")
+		f.Flush()
+		time.Sleep(think)
+		io.WriteString(w, "data: late\n\n")
+		f.Flush()
+	}))
+	t.Cleanup(up.Close)
+
+	h := New(&Config{Upstream: up.URL}, "example.test", "")
+	if h == nil {
+		t.Fatal("no handler")
+	}
+	live := httptest.NewServer(h)
+	t.Cleanup(live.Close)
+
+	req, err := http.NewRequest(http.MethodPost, live.URL+"/v1/messages", strings.NewReader(`{"stream":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	br := bufio.NewReader(resp.Body)
+	start := time.Now()
+	var first strings.Builder
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("reading the first event: %v", err)
+		}
+		first.WriteString(line)
+		if line == "\n" {
+			break
+		}
+	}
+	if d := time.Since(start); d > think/2 {
+		t.Errorf("the first event took %s, want well under %s", d, think)
+	}
+	if !strings.Contains(first.String(), "early") {
+		t.Errorf("the first event is %q", first.String())
+	}
+	rest, err := io.ReadAll(br)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(rest), "late") {
+		t.Errorf("the rest of the stream is %q", rest)
 	}
 }
