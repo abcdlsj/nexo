@@ -93,7 +93,7 @@ func createClient(cfg Config) (*lego.Client, error) {
 	} else {
 		c.CADirURL = lego.LEDirectoryProduction
 	}
-	c.Certificate.KeyType = certcrypto.RSA2048
+	c.Certificate.KeyType = certcrypto.EC256
 
 	client, err := lego.NewClient(c)
 	if err != nil {
