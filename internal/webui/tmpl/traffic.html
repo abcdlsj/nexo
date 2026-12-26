@@ -139,24 +139,30 @@
       replaceChildrenWithRows(document.getElementById('requestsTableBody'), rows);
     }
 
+    // Returning to the tab starts a fetch while an older one may still be out;
+    // only the newest one paints, so the tables never step back to older data.
+    var trafficSeq = 0;
     async function fetchTrafficData() {
+      var seq = ++trafficSeq;
       var spinner = document.getElementById('spinner');
       spinner.textContent = '↻';
       try {
         var response = await fetch('/api/traffic', { credentials: 'same-origin', cache: 'no-store' });
         if (!response.ok) throw new Error('HTTP ' + response.status);
         var data = await response.json();
+        if (seq !== trafficSeq) return;
         updateStats(data);
         updateDomainTable(data);
         updateRequestsTable(data);
         document.getElementById('lastUpdate').textContent = 'Updated ' + new Date().toLocaleTimeString();
         refreshFailed = false;
       } catch (error) {
+        if (seq !== trafficSeq) return;
         document.getElementById('lastUpdate').textContent = 'Refresh failed';
         if (!refreshFailed) showToast('Traffic refresh failed', 'error');
         refreshFailed = true;
       } finally {
-        spinner.textContent = '●';
+        if (seq === trafficSeq) spinner.textContent = '●';
       }
     }
     function stopRefresh() {
